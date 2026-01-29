@@ -125,8 +125,6 @@ class InteractiveResearchManager:
         Returns:
             The agent run result
         """
-        import os
-
         # Use workflow.now() for deterministic time in Temporal workflows
         start_time = workflow.now()
         result = await Runner.run(agent, input_data, run_config=self.run_config)
@@ -136,8 +134,6 @@ class InteractiveResearchManager:
         # Create LLM trace in LangSmith
         if _langsmith_available:
             try:
-                project = os.getenv("LANGSMITH_PROJECT", "temporal-research-agents")
-
                 # Extract input as string
                 if isinstance(input_data, str):
                     input_text = input_data
@@ -169,7 +165,7 @@ class InteractiveResearchManager:
                             }
                             break
 
-                # Create LLM run
+                # Create LLM run - use default project name to avoid os.getenv in sandbox
                 rt = RunTree(
                     name=f"{agent_name} ({model_name})",
                     run_type="llm",
@@ -190,7 +186,6 @@ class InteractiveResearchManager:
                             "model": model_name,
                         },
                     },
-                    project_name=project,
                 )
 
                 outputs = {"output": output_text}
@@ -200,9 +195,10 @@ class InteractiveResearchManager:
 
                 rt.end(outputs=outputs)
                 rt.post()
+                workflow.logger.info(f"[LangSmith] Posted LLM trace for {agent_name}")
             except Exception as e:
-                # Non-fatal - don't break the workflow if tracing fails
-                pass
+                # Log the error so we can debug
+                workflow.logger.warning(f"[LangSmith] Failed to post LLM trace: {e}")
 
         return result
 
