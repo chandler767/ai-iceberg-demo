@@ -115,7 +115,7 @@ User Query
     ▼
 ┌─────────────────┐
 │ Planner Agent   │ ──► Creates search plan
-│    (gpt-4o)     │
+│  (gpt-4o-mini)  │
 └─────────────────┘
     │
     ▼
@@ -133,6 +133,16 @@ User Query
     ▼
 Research Report + PDF
 ```
+
+## LangSmith Integration
+
+The application uses two complementary tracing mechanisms for LangSmith observability:
+
+1. **LLM Call Tracing** - Uses LangSmith's `RunTree` API to capture each agent's LLM call with `run_type="llm"`. Since the OpenAI Agents SDK runs within Temporal's workflow sandbox (which blocks automatic instrumentation), each agent call is explicitly wrapped in `research_manager.py`. This captures the agent name, model, input prompt, output response, and latency for the Triage, Planner, Search, Writer, ImageGen, and PDF Generator agents.
+
+2. **OpenTelemetry Spans** - Uses Temporal's `TracingInterceptor` with an OTLP exporter to send workflow and activity execution spans to LangSmith. This provides visibility into the Temporal orchestration layer.
+
+Both systems initialize at worker startup, and all tracing is non-fatal so the application runs normally if LangSmith is unavailable.
 
 ## Troubleshooting
 
