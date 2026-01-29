@@ -1,4 +1,5 @@
 import asyncio
+import time
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -15,6 +16,34 @@ from openai_agents.workflows.research_agents.research_models import (
     SingleClarificationInput,
     UserQueryInput,
 )
+
+# LangSmith tracing for activities (runs outside Temporal sandbox)
+try:
+    from langsmith.run_trees import RunTree
+    import os
+
+    _ls_available = True
+except ImportError:
+    _ls_available = False
+
+
+def _ls_trace_activity(name: str, inputs: dict, outputs: dict = None) -> None:
+    """Post a LangSmith trace for an activity. Non-fatal on any error."""
+    if not _ls_available:
+        return
+    try:
+        project = os.getenv("LANGSMITH_PROJECT", "temporal-research-agents")
+        rt = RunTree(
+            name=name,
+            run_type="tool",
+            inputs=inputs,
+            project_name=project,
+            tags=["activity", "temporal"],
+        )
+        rt.end(outputs=outputs or inputs)
+        rt.post()
+    except Exception:
+        pass
 
 
 @dataclass
@@ -77,6 +106,7 @@ async def check_knowledge_graph_exact_match(
     input: KnowledgeGraphExactMatchInput,
 ) -> KnowledgeGraphExactMatchResult:
     """Check if there's an exact match in the knowledge graph"""
+    start = time.time()
     try:
         from openai_agents.memory.neo4j_rag import get_neo4j_rag
 
@@ -86,6 +116,10 @@ async def check_knowledge_graph_exact_match(
         rag = await get_neo4j_rag()
         if not rag:
             activity.logger.warning("⚠️ Neo4j RAG not available")
+            _ls_trace_activity("check_kg_exact_match", {
+                "query": input.query[:200],
+                "min_score": input.min_score,
+            }, {"found": False, "reason": "rag_unavailable", "elapsed_s": round(time.time() - start, 3)})
             return KnowledgeGraphExactMatchResult(found=False)
 
         match = await rag.get_best_match(input.query, min_score=input.min_score)
@@ -96,6 +130,10 @@ async def check_knowledge_graph_exact_match(
             activity.logger.info(
                 f"🎯 Found high similarity match (score: {score:.2f}) in knowledge graph! Result ID: {result_id}, Image: {image_file_path}"
             )
+            _ls_trace_activity("check_kg_exact_match", {
+                "query": input.query[:200],
+                "min_score": input.min_score,
+            }, {"found": True, "score": score, "result_id": result_id, "elapsed_s": round(time.time() - start, 3)})
             return KnowledgeGraphExactMatchResult(
                 found=True,
                 short_summary=node_dict.get("short_summary", ""),
@@ -108,9 +146,17 @@ async def check_knowledge_graph_exact_match(
             activity.logger.info(
                 f"❌ No exact match found (similarity < {input.min_score})"
             )
+            _ls_trace_activity("check_kg_exact_match", {
+                "query": input.query[:200],
+                "min_score": input.min_score,
+            }, {"found": False, "elapsed_s": round(time.time() - start, 3)})
             return KnowledgeGraphExactMatchResult(found=False)
     except Exception as e:
         activity.logger.error(f"❌ Knowledge graph exact match check failed: {e}")
+        _ls_trace_activity("check_kg_exact_match", {
+            "query": input.query[:200],
+            "min_score": input.min_score,
+        }, {"found": False, "error": str(e)[:200], "elapsed_s": round(time.time() - start, 3)})
         import traceback
 
         traceback.print_exc()
@@ -122,6 +168,7 @@ async def search_knowledge_graph(
     input: KnowledgeGraphSearchInput,
 ) -> KnowledgeGraphSearchResult:
     """Search knowledge graph for relevant context"""
+    start = time.time()
     try:
         from openai_agents.memory.neo4j_rag import get_neo4j_rag
 
@@ -131,6 +178,11 @@ async def search_knowledge_graph(
         rag = await get_neo4j_rag()
         if not rag:
             activity.logger.warning("⚠️ Neo4j RAG not available")
+            _ls_trace_activity("search_kg_context", {
+                "query": input.query[:200],
+                "min_score": input.min_score,
+                "limit": input.limit,
+            }, {"context_found": False, "reason": "rag_unavailable", "elapsed_s": round(time.time() - start, 3)})
             return KnowledgeGraphSearchResult(context="")
 
         context = await rag.get_relevant_context(
@@ -139,9 +191,22 @@ async def search_knowledge_graph(
         activity.logger.info(
             f"✅ Retrieved {len(context)} characters of context from knowledge graph"
         )
+        _ls_trace_activity("search_kg_context", {
+            "query": input.query[:200],
+            "min_score": input.min_score,
+            "limit": input.limit,
+        }, {
+            "context_found": bool(context.strip()),
+            "context_length": len(context),
+            "elapsed_s": round(time.time() - start, 3),
+        })
         return KnowledgeGraphSearchResult(context=context)
     except Exception as e:
         activity.logger.error(f"❌ Knowledge graph search failed: {e}")
+        _ls_trace_activity("search_kg_context", {
+            "query": input.query[:200],
+            "min_score": input.min_score,
+        }, {"context_found": False, "error": str(e)[:200], "elapsed_s": round(time.time() - start, 3)})
         import traceback
 
         traceback.print_exc()
@@ -157,6 +222,14 @@ async def process_clarification(
         f"Processing clarification answer {input.current_question_index + 1}/{input.total_questions}: "
         f"'{input.answer}' for question: '{input.current_question}'"
     )
+
+    _ls_trace_activity("process_clarification", {
+        "question_index": input.current_question_index,
+        "total_questions": input.total_questions,
+        "question": (input.current_question or "")[:200],
+        "answer": input.answer[:200],
+        "attempt": activity.info().attempt,
+    })
 
     # Simulate cloud provider outages for the second-to-last question
     is_second_last_question = (

@@ -1,4 +1,6 @@
 import base64
+import os
+import time
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Literal, Optional
@@ -7,6 +9,33 @@ from openai import OpenAI
 from PIL import Image
 from pydantic import BaseModel
 from temporalio import activity
+
+# LangSmith tracing for image generation activity
+try:
+    from langsmith.run_trees import RunTree
+
+    _ls_available = True
+except ImportError:
+    _ls_available = False
+
+
+def _ls_trace(name: str, inputs: dict, outputs: dict = None) -> None:
+    """Post a LangSmith trace for image generation. Non-fatal on error."""
+    if not _ls_available:
+        return
+    try:
+        project = os.getenv("LANGSMITH_PROJECT", "temporal-research-agents")
+        rt = RunTree(
+            name=name,
+            run_type="tool",
+            inputs=inputs,
+            project_name=project,
+            tags=["activity", "image-generation"],
+        )
+        rt.end(outputs=outputs or inputs)
+        rt.post()
+    except Exception:
+        pass
 
 ImageSize = Literal["1024x1024", "1536x1024", "1024x1536", "auto"]
 ImageOutputFormat = Literal["png", "jpeg", "webp"]
@@ -120,6 +149,17 @@ async def generate_image(
             f"type: {mime_type}, saved to: {image_path}"
         )
 
+        _ls_trace("generate_image", {
+            "prompt": prompt[:200],
+            "size": styling_options.size,
+            "format": styling_options.output_format,
+        }, {
+            "success": True,
+            "image_path": str(image_path),
+            "image_bytes": len(image_bytes),
+            "mime_type": mime_type,
+        })
+
         return ImageGenerationResult(
             image_file_path=str(image_path), mime_type=mime_type, success=True
         )
@@ -151,6 +191,14 @@ async def generate_image(
                 non_retryable=True,
                 type="ImageGenerationError",
             )
+
+        _ls_trace("generate_image", {
+            "prompt": prompt[:200],
+        }, {
+            "success": False,
+            "error": str(e)[:200],
+            "error_type": type(e).__name__,
+        })
 
         # Otherwise return graceful failure for retryable errors
         return ImageGenerationResult(

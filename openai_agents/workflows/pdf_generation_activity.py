@@ -6,6 +6,33 @@ import markdown
 from pydantic import BaseModel
 from temporalio import activity
 
+# LangSmith tracing for PDF generation activity
+try:
+    from langsmith.run_trees import RunTree
+
+    _ls_available = True
+except ImportError:
+    _ls_available = False
+
+
+def _ls_trace(name: str, inputs: dict, outputs: dict = None) -> None:
+    """Post a LangSmith trace for PDF generation. Non-fatal on error."""
+    if not _ls_available:
+        return
+    try:
+        project = os.getenv("LANGSMITH_PROJECT", "temporal-research-agents")
+        rt = RunTree(
+            name=name,
+            run_type="tool",
+            inputs=inputs,
+            project_name=project,
+            tags=["activity", "pdf-generation"],
+        )
+        rt.end(outputs=outputs or inputs)
+        rt.post()
+    except Exception:
+        pass
+
 # Set library path for WeasyPrint if not already set
 if not os.environ.get("DYLD_FALLBACK_LIBRARY_PATH"):
     os.environ["DYLD_FALLBACK_LIBRARY_PATH"] = "/opt/homebrew/lib"
@@ -103,9 +130,25 @@ async def generate_pdf(
         # Generate PDF directly to file
         weasyprint.HTML(string=full_html).write_pdf(str(pdf_path))
 
+        _ls_trace("generate_pdf", {
+            "title": title,
+            "markdown_length": len(markdown_content),
+            "has_styling": styling_options is not None,
+        }, {
+            "success": True,
+            "pdf_path": str(pdf_path),
+        })
+
         return PDFGenerationResult(pdf_file_path=str(pdf_path), success=True)
 
     except Exception as e:
+        _ls_trace("generate_pdf", {
+            "title": title,
+            "markdown_length": len(markdown_content),
+        }, {
+            "success": False,
+            "error": str(e)[:200],
+        })
         return PDFGenerationResult(
             pdf_file_path="", success=False, error_message=str(e)
         )

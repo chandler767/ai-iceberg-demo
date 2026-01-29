@@ -5,6 +5,7 @@ import logging
 import os
 from datetime import timedelta
 
+from agents import set_trace_processors
 from dotenv import load_dotenv
 from temporalio.client import Client
 from temporalio.common import RetryPolicy
@@ -21,6 +22,7 @@ from openai_agents.workflows.interactive_research_workflow import (
     search_knowledge_graph,
 )
 from openai_agents.workflows.pdf_generation_activity import generate_pdf
+from openai_agents.tracing import init_langsmith, setup_otel_tracing
 
 # Load environment variables
 load_dotenv()
@@ -35,6 +37,29 @@ logging.getLogger("openai.agents").setLevel(logging.CRITICAL)
 async def main():
     logging.basicConfig(level=logging.INFO)
 
+    # Initialize LangSmith tracing (RunTree-based agent traces)
+    if init_langsmith():
+        print("LangSmith tracing enabled for worker")
+        # Set up OpenAI Agents SDK trace processor to capture LLM calls
+        try:
+            from langsmith.wrappers import OpenAIAgentsTracingProcessor
+
+            project_name = os.getenv("LANGSMITH_PROJECT", "temporal-research-agents")
+            processor = OpenAIAgentsTracingProcessor(project_name=project_name)
+            set_trace_processors([processor])
+            print(f"OpenAI Agents trace processor configured (project: {project_name})")
+        except ImportError as e:
+            print(f"Warning: Could not set up OpenAI Agents trace processor: {e}")
+    else:
+        print("LangSmith tracing not configured (worker will run without tracing)")
+
+    # Initialize OpenTelemetry tracing (Temporal workflow/activity spans via OTLP)
+    otel_interceptor = setup_otel_tracing()
+    if otel_interceptor:
+        print("OpenTelemetry tracing enabled - exporting Temporal spans to LangSmith via OTLP")
+    else:
+        print("OpenTelemetry tracing not configured (Temporal spans will not be exported)")
+
     config = ClientConfig.load_client_connect_config()
     config.setdefault("target_host", "localhost:7233")
     config.setdefault("namespace", "default")
@@ -43,8 +68,14 @@ async def main():
         f"Connecting to Temporal at {config.get('target_host')} in namespace {config.get('namespace')}"
     )
 
+    # Build interceptors list
+    interceptors = []
+    if otel_interceptor:
+        interceptors.append(otel_interceptor)
+
     client = await Client.connect(
         **config,
+        interceptors=interceptors,
         plugins=[
             OpenAIAgentsPlugin(
                 model_params=ModelActivityParameters(

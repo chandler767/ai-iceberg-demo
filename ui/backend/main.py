@@ -12,9 +12,13 @@ Environment Variables:
 - NEO4J_URI: Neo4j connection URI (default: bolt://localhost:7687)
 - NEO4J_USER: Neo4j username (default: neo4j)
 - NEO4J_PASSWORD: Neo4j password (required for memory features)
+- LANGSMITH_API_KEY: LangSmith API key for tracing (optional)
+- LANGSMITH_TRACING: Enable tracing (default: true)
+- LANGSMITH_PROJECT: LangSmith project name (default: temporal-research-agents)
 """
 
 import os
+import time
 import uuid
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -30,6 +34,7 @@ from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.envconfig import ClientConfig
 
 from openai_agents.memory.neo4j_memory import get_neo4j_memory
+from openai_agents.tracing import init_langsmith, setup_otel_tracing
 from openai_agents.workflows.interactive_research_workflow import (
     InteractiveResearchResult,
     InteractiveResearchWorkflow,
@@ -43,6 +48,33 @@ from openai_agents.workflows.research_agents.research_models import (
 load_dotenv()
 
 TEMPORAL_TASK_QUEUE = os.getenv("TEMPORAL_TASK_QUEUE", "research-queue")
+
+# LangSmith tracing for API endpoints
+try:
+    from langsmith.run_trees import RunTree
+
+    _ls_available = True
+except ImportError:
+    _ls_available = False
+
+
+def _ls_trace_endpoint(name: str, inputs: dict, outputs: dict = None) -> None:
+    """Post a LangSmith trace for an API endpoint. Non-fatal on error."""
+    if not _ls_available:
+        return
+    try:
+        project = os.getenv("LANGSMITH_PROJECT", "temporal-research-agents")
+        rt = RunTree(
+            name=name,
+            run_type="chain",
+            inputs=inputs,
+            project_name=project,
+            tags=["api", "fastapi"],
+        )
+        rt.end(outputs=outputs or inputs)
+        rt.post()
+    except Exception:
+        pass
 
 
 def extract_h1_from_markdown(markdown: str) -> Optional[str]:
@@ -68,6 +100,21 @@ def extract_h1_from_markdown(markdown: str) -> Optional[str]:
 
     return None
 
+
+# ============================================
+# Initialize LangSmith Tracing
+# ============================================
+if init_langsmith():
+    print("LangSmith tracing enabled for backend API")
+else:
+    print("LangSmith tracing not configured (API will run without tracing)")
+
+# Initialize OpenTelemetry tracing (Temporal workflow/activity spans via OTLP)
+_otel_interceptor = setup_otel_tracing()
+if _otel_interceptor:
+    print("OpenTelemetry tracing enabled - exporting Temporal spans to LangSmith via OTLP")
+else:
+    print("OpenTelemetry tracing not configured (Temporal spans will not be exported)")
 
 # ============================================
 # FastAPI App Setup
@@ -108,8 +155,14 @@ async def get_temporal_client() -> Client:
         f"Connecting to Temporal at {temporal_config.get('target_host')} in namespace {temporal_config.get('namespace')}"
     )
 
+    # Build interceptors list for OpenTelemetry tracing
+    interceptors = []
+    if _otel_interceptor:
+        interceptors.append(_otel_interceptor)
+
     temporal_client = await Client.connect(
         **temporal_config,
+        interceptors=interceptors,
         data_converter=pydantic_data_converter,
     )
     return temporal_client
@@ -198,6 +251,7 @@ async def start_research(request: StartResearchRequest):
         workflow_id: Unique identifier for tracking the workflow
         status: Initial status ("started")
     """
+    start_time = time.time()
     client = await get_temporal_client()
     workflow_id = f"interactive-research-{uuid.uuid4().hex[:8]}"
 
@@ -212,6 +266,17 @@ async def start_research(request: StartResearchRequest):
         InteractiveResearchWorkflow.start_research,
         UserQueryInput(query=request.query.strip()),
     )
+
+    _ls_trace_endpoint("api.start_research", {
+        "query": request.query.strip()[:200],
+        "workflow_id": workflow_id,
+    }, {
+        "workflow_id": workflow_id,
+        "status": status.status,
+        "has_clarifications": bool(status.clarification_questions),
+        "questions_count": len(status.clarification_questions or []),
+        "elapsed_s": round(time.time() - start_time, 3),
+    })
 
     # Save conversation to Neo4j memory
     memory = await get_neo4j_memory()
@@ -426,6 +491,7 @@ async def submit_answer(
         workflow_status: Current workflow status after answer
         questions_remaining: Number of questions left
     """
+    start_time = time.time()
     client = await get_temporal_client()
     handle = client.get_workflow_handle(workflow_id)
 
@@ -437,6 +503,16 @@ async def submit_answer(
     )
 
     status = await handle.query(InteractiveResearchWorkflow.get_status)
+
+    _ls_trace_endpoint("api.submit_answer", {
+        "workflow_id": workflow_id,
+        "question_index": current_question_index,
+        "answer": request.answer.strip()[:200],
+    }, {
+        "workflow_status": status.status,
+        "questions_remaining": len(status.clarification_questions or []) - status.current_question_index,
+        "elapsed_s": round(time.time() - start_time, 3),
+    })
 
     # Save user's answer as a human message
     memory = await get_neo4j_memory()
@@ -494,6 +570,7 @@ async def get_result(workflow_id: str):
         short_summary: Brief summary of findings
         follow_up_questions: Suggested follow-up questions
     """
+    start_time = time.time()
     client = await get_temporal_client()
     handle = client.get_workflow_handle(workflow_id)
 
@@ -503,6 +580,15 @@ async def get_result(workflow_id: str):
         raise HTTPException(status_code=400, detail="Research not complete yet")
 
     result = await handle.result()
+
+    _ls_trace_endpoint("api.get_result", {
+        "workflow_id": workflow_id,
+    }, {
+        "workflow_id": workflow_id,
+        "has_result": result is not None,
+        "report_length": len(result.markdown_report if hasattr(result, "markdown_report") else result.get("markdown_report", "")) if result else 0,
+        "elapsed_s": round(time.time() - start_time, 3),
+    })
 
     # Handle both dict and InteractiveResearchResult objects
     if isinstance(result, dict):
@@ -736,6 +822,8 @@ async def health_check():
     memory = await get_neo4j_memory()
     neo4j_status = "connected" if memory else "not_configured"
 
+    from openai_agents.tracing.langsmith_tracing import is_tracing_enabled
+
     return {
         "status": "healthy",
         # "temporal_profile": TEMPORAL_PROFILE,
@@ -743,6 +831,8 @@ async def health_check():
         "temporal_namespace": temporal_config.get("namespace"),
         "task_queue": TEMPORAL_TASK_QUEUE,
         "neo4j_memory": neo4j_status,
+        "langsmith_tracing": "enabled" if is_tracing_enabled() else "disabled",
+        "langsmith_project": os.getenv("LANGSMITH_PROJECT", "temporal-research-agents"),
     }
 
 

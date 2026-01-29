@@ -20,8 +20,10 @@ with workflow.unsafe.imports_passed_through():
         TResponseInputItem,
         custom_span,
         gen_trace_id,
+        set_trace_processors,
         trace,
     )
+
 
     from openai_agents.workflows.research_agents.clarifying_agent import Clarifications
     from openai_agents.workflows.research_agents.imagegen_agent import (
@@ -46,6 +48,15 @@ with workflow.unsafe.imports_passed_through():
         ReportData,
         new_writer_agent,
     )
+
+    # LangSmith tracing for agent observability
+    try:
+        from langsmith import traceable as _ls_traceable
+        from langsmith.run_trees import RunTree
+
+        _langsmith_available = True
+    except ImportError:
+        _langsmith_available = False
 
 
 @dataclass
@@ -78,6 +89,25 @@ class InteractiveResearchManager:
             None  # Image path from existing Result node if reused
         )
 
+    def _ls_log(self, event_name: str, metadata: dict) -> None:
+        """Log a LangSmith trace event via RunTree. Non-fatal on failure."""
+        if not _langsmith_available:
+            return
+        try:
+            import os
+
+            project = os.getenv("LANGSMITH_PROJECT", "temporal-research-agents")
+            rt = RunTree(
+                name=event_name,
+                run_type="chain",
+                inputs=metadata,
+                project_name=project,
+            )
+            rt.end(outputs=metadata)
+            rt.post()
+        except Exception:
+            pass
+
     async def run(self, query: str, use_clarifications: bool = False) -> str:
         """
         Run research with optional clarifying questions flow
@@ -98,6 +128,12 @@ class InteractiveResearchManager:
         """Original direct research flow with parallel image generation"""
         trace_id = gen_trace_id()
         with trace("Research trace", trace_id=trace_id):
+            self._ls_log("research_pipeline_start", {
+                "query": query[:200],
+                "trace_id": trace_id,
+                "flow": "direct",
+            })
+
             # Start image generation immediately to run in parallel with entire research pipeline
             workflow.logger.info(
                 "Starting image generation in parallel with research pipeline"
@@ -110,6 +146,10 @@ class InteractiveResearchManager:
                 workflow.logger.info(
                     "Found exact match in knowledge graph, returning prior result"
                 )
+                self._ls_log("knowledge_graph_exact_match_hit", {
+                    "query": query[:200],
+                    "summary": exact_match.short_summary[:200],
+                })
                 return exact_match
 
             # SECOND: Search knowledge graph for context (similarity >= 0.5)
@@ -135,12 +175,26 @@ class InteractiveResearchManager:
             self.research_image_path = image_path
             self.research_image_description = image_description
 
+            self._ls_log("research_pipeline_complete", {
+                "query": query[:200],
+                "report_length": len(report.markdown_report),
+                "summary": report.short_summary[:200],
+                "search_results_count": len(search_results),
+                "kg_context_used": kg_context is not None,
+                "image_generated": image_path is not None,
+            })
+
         return report
 
     async def run_with_clarifications_start(self, query: str) -> ClarificationResult:
         """Start clarification flow and return whether clarifications are needed"""
         trace_id = gen_trace_id()
         with trace("Clarification check", trace_id=trace_id):
+            self._ls_log("clarification_check_start", {
+                "query": query[:200],
+                "trace_id": trace_id,
+            })
+
             # FIRST: Check knowledge graph for exact match (similarity >= 0.8)
             # If found, return it directly without clarifications or new research
             exact_match = await self._check_knowledge_graph_for_exact_match(query)
@@ -148,6 +202,10 @@ class InteractiveResearchManager:
                 workflow.logger.info(
                     "Found exact match in knowledge graph, returning prior result"
                 )
+                self._ls_log("clarification_check_kg_hit", {
+                    "query": query[:200],
+                    "outcome": "knowledge_graph_exact_match",
+                })
                 return ClarificationResult(
                     needs_clarifications=False,
                     report_data=exact_match,
@@ -159,6 +217,12 @@ class InteractiveResearchManager:
 
             # THIRD: Start with triage agent to determine if clarifications are needed
             input_items: list[TResponseInputItem] = [{"content": query, "role": "user"}]
+
+            self._ls_log("triage_agent_start", {
+                "query": query[:200],
+                "agent": "Triage Agent",
+                "model": "gpt-4o-mini",
+            })
             result = await Runner.run(
                 self.triage_agent,
                 input_items,
@@ -168,10 +232,20 @@ class InteractiveResearchManager:
             # Check if clarifications were generated
             clarifications = self._extract_clarifications(result)
             if clarifications and isinstance(clarifications, Clarifications):
+                self._ls_log("triage_agent_complete", {
+                    "query": query[:200],
+                    "outcome": "needs_clarifications",
+                    "questions_count": len(clarifications.questions),
+                    "questions": clarifications.questions,
+                })
                 return ClarificationResult(
                     needs_clarifications=True, questions=clarifications.questions
                 )
             else:
+                self._ls_log("triage_agent_complete", {
+                    "query": query[:200],
+                    "outcome": "direct_research",
+                })
                 # No clarifications needed, continue with research
                 # Start image generation immediately to run in parallel with entire research pipeline
                 workflow.logger.info(
@@ -200,6 +274,12 @@ class InteractiveResearchManager:
                 self.research_image_path = image_path
                 self.research_image_description = image_description
 
+                self._ls_log("clarification_check_complete", {
+                    "query": query[:200],
+                    "outcome": "direct_research_complete",
+                    "report_length": len(report.markdown_report),
+                    "search_results_count": len(search_results),
+                })
                 return ClarificationResult(
                     needs_clarifications=False,
                     research_output=report.markdown_report,
@@ -215,6 +295,15 @@ class InteractiveResearchManager:
             # Enrich the query with clarification responses
             enriched_query = self._enrich_query(original_query, questions, responses)
 
+            self._ls_log("research_with_clarifications_start", {
+                "original_query": original_query[:200],
+                "enriched_query": enriched_query[:300],
+                "trace_id": trace_id,
+                "questions_count": len(questions),
+                "responses_count": len(responses),
+                "flow": "clarifications_complete",
+            })
+
             # FIRST: Check knowledge graph for exact match with enriched query (similarity >= 0.8)
             exact_match = await self._check_knowledge_graph_for_exact_match(
                 enriched_query
@@ -223,6 +312,10 @@ class InteractiveResearchManager:
                 workflow.logger.info(
                     "Found exact match in knowledge graph after clarifications, returning prior result"
                 )
+                self._ls_log("research_with_clarifications_kg_hit", {
+                    "enriched_query": enriched_query[:200],
+                    "outcome": "knowledge_graph_exact_match",
+                })
                 return exact_match
 
             # Start image generation immediately to run in parallel with entire research pipeline
@@ -255,6 +348,15 @@ class InteractiveResearchManager:
             # Store image data for PDF generation
             self.research_image_path = image_path
             self.research_image_description = image_description
+
+            self._ls_log("research_with_clarifications_complete", {
+                "enriched_query": enriched_query[:200],
+                "report_length": len(report.markdown_report),
+                "summary": report.short_summary[:200],
+                "search_results_count": len(search_results),
+                "kg_context_used": kg_context is not None,
+                "image_generated": image_path is not None,
+            })
 
             return report
 
@@ -320,6 +422,10 @@ class InteractiveResearchManager:
                 KnowledgeGraphExactMatchInput,
             )
 
+            self._ls_log("kg_exact_match_check_start", {
+                "query": query[:200],
+                "min_score": 0.8,
+            })
             workflow.logger.info(
                 f"🔍 Attempting to check knowledge graph for exact match (>=0.8) for query: '{query}'"
             )
@@ -346,6 +452,13 @@ class InteractiveResearchManager:
                     f"   Stored existing_image_path: {self.existing_image_path}"
                 )
 
+                self._ls_log("kg_exact_match_check_complete", {
+                    "query": query[:200],
+                    "found": True,
+                    "score": result.score,
+                    "result_id": result.result_id,
+                })
+
                 # Convert Result to ReportData
                 return ReportData(
                     short_summary=result.short_summary or "",
@@ -354,9 +467,17 @@ class InteractiveResearchManager:
                 )
             else:
                 workflow.logger.info(f"❌ No exact match found (similarity < 0.8)")
+                self._ls_log("kg_exact_match_check_complete", {
+                    "query": query[:200],
+                    "found": False,
+                })
             return None
         except Exception as e:
             workflow.logger.error(f"❌ Knowledge graph exact match check failed: {e}")
+            self._ls_log("kg_exact_match_check_error", {
+                "query": query[:200],
+                "error": str(e)[:200],
+            })
             import traceback
 
             traceback.print_exc()
@@ -379,6 +500,11 @@ class InteractiveResearchManager:
                 KnowledgeGraphSearchInput,
             )
 
+            self._ls_log("kg_context_search_start", {
+                "query": query[:200],
+                "min_score": 0.5,
+                "limit": 3,
+            })
             workflow.logger.info(
                 f"Searching knowledge graph for context (>=0.5) for query: {query[:50]}..."
             )
@@ -394,28 +520,56 @@ class InteractiveResearchManager:
                 workflow.logger.info(
                     f"Found knowledge graph context for query: {query[:50]}..."
                 )
+                self._ls_log("kg_context_search_complete", {
+                    "query": query[:200],
+                    "context_found": True,
+                    "context_length": len(result.context),
+                })
                 return result.context
             else:
                 workflow.logger.info("No relevant context found in knowledge graph")
+                self._ls_log("kg_context_search_complete", {
+                    "query": query[:200],
+                    "context_found": False,
+                })
             return None
         except Exception as e:
             workflow.logger.warning(f"Knowledge graph search failed: {e}")
+            self._ls_log("kg_context_search_error", {
+                "query": query[:200],
+                "error": str(e)[:200],
+            })
             import traceback
 
             traceback.print_exc()
             return None
 
     async def _plan_searches(self, query: str) -> WebSearchPlan:
+        self._ls_log("planner_agent_start", {
+            "query": query[:200],
+            "agent": "PlannerAgent",
+            "model": "gpt-4o",
+        })
         input_str: str = f"Query: {query}"
         result = await Runner.run(
             self.planner_agent,
             input_str,
             run_config=self.run_config,
         )
-        return result.final_output_as(WebSearchPlan)
+        plan = result.final_output_as(WebSearchPlan)
+        self._ls_log("planner_agent_complete", {
+            "query": query[:200],
+            "searches_planned": len(plan.searches),
+            "search_terms": [s.query for s in plan.searches],
+        })
+        return plan
 
     async def _perform_searches(self, search_plan: WebSearchPlan) -> list[str]:
         with custom_span("Search the web"):
+            self._ls_log("web_search_batch_start", {
+                "total_searches": len(search_plan.searches),
+                "search_terms": [s.query for s in search_plan.searches],
+            })
             num_completed = 0
             tasks = [
                 asyncio.create_task(self._search(item)) for item in search_plan.searches
@@ -426,6 +580,11 @@ class InteractiveResearchManager:
                 if result is not None:
                     results.append(result)
                 num_completed += 1
+            self._ls_log("web_search_batch_complete", {
+                "total_searches": len(search_plan.searches),
+                "successful_searches": len(results),
+                "failed_searches": len(search_plan.searches) - len(results),
+            })
             return results
 
     async def _search(self, item: WebSearchItem) -> str | None:
@@ -438,11 +597,31 @@ class InteractiveResearchManager:
                 input_str,
                 run_config=self.run_config,
             )
-            return str(result.final_output)
-        except Exception:
+            output = str(result.final_output)
+            self._ls_log("search_agent_complete", {
+                "search_term": item.query,
+                "reason": item.reason[:100],
+                "result_length": len(output),
+                "success": True,
+            })
+            return output
+        except Exception as e:
+            self._ls_log("search_agent_error", {
+                "search_term": item.query,
+                "reason": item.reason[:100],
+                "error": str(e)[:200],
+                "success": False,
+            })
             return None
 
     async def _write_report(self, query: str, search_results: list[str]) -> ReportData:
+        self._ls_log("writer_agent_start", {
+            "query": query[:200],
+            "agent": "WriterAgent",
+            "model": "o3-mini",
+            "search_results_count": len(search_results),
+            "total_input_length": sum(len(r) for r in search_results),
+        })
         input_str: str = (
             f"Original query: {query}\nSummarized search results: {search_results}"
         )
@@ -455,6 +634,12 @@ class InteractiveResearchManager:
         )
 
         report_data = markdown_result.final_output_as(ReportData)
+        self._ls_log("writer_agent_complete", {
+            "query": query[:200],
+            "report_length": len(report_data.markdown_report),
+            "summary_length": len(report_data.short_summary),
+            "follow_up_count": len(report_data.follow_up_questions),
+        })
         return report_data
 
     async def _generate_research_image(
@@ -476,6 +661,11 @@ class InteractiveResearchManager:
         """
         with custom_span("Generate research image"):
             try:
+                self._ls_log("imagegen_agent_start", {
+                    "query": query[:200],
+                    "agent": "ImageGenAgent",
+                    "model": "gpt-4o-mini",
+                })
                 workflow.logger.info("Generating image with ImageGenAgent...")
 
                 result = await Runner.run(
@@ -514,11 +704,23 @@ class InteractiveResearchManager:
                     else:
                         workflow.logger.warning(f"Image generation failed: {error_msg}")
 
+                    self._ls_log("imagegen_agent_complete", {
+                        "query": query[:200],
+                        "success": False,
+                        "error": error_msg[:200],
+                        "non_retryable": is_non_retryable if error_msg else False,
+                    })
                     return (None, None)
 
                 workflow.logger.info(
                     f"Image generated successfully: {image_output.image_file_path}"
                 )
+                self._ls_log("imagegen_agent_complete", {
+                    "query": query[:200],
+                    "success": True,
+                    "image_path": image_output.image_file_path,
+                    "description": image_output.image_description[:200],
+                })
 
                 return (
                     image_output.image_file_path,
@@ -531,11 +733,21 @@ class InteractiveResearchManager:
                 workflow.logger.warning(
                     f"Image generation activity failed: {error_str}. Continuing without image."
                 )
+                self._ls_log("imagegen_agent_error", {
+                    "query": query[:200],
+                    "success": False,
+                    "error": error_str[:200],
+                })
                 return (None, None)
 
     async def _generate_pdf_report(self, report_data: ReportData) -> str | None:
         """Generate PDF from markdown report, return file path"""
         try:
+            self._ls_log("pdfgen_agent_start", {
+                "agent": "PDFGeneratorAgent",
+                "model": "gpt-4o-mini",
+                "markdown_length": len(report_data.markdown_report),
+            })
             pdf_result = await Runner.run(
                 self.pdf_generator_agent,
                 f"Convert this markdown report to PDF:\n\n{report_data.markdown_report}",
@@ -544,8 +756,18 @@ class InteractiveResearchManager:
 
             pdf_output = pdf_result.final_output_as(type(pdf_result.final_output))
             if pdf_output.success:
+                self._ls_log("pdfgen_agent_complete", {
+                    "success": True,
+                    "pdf_path": pdf_output.pdf_file_path,
+                })
                 return pdf_output.pdf_file_path
-        except Exception:
-            # If PDF generation fails, return None
-            pass
+            self._ls_log("pdfgen_agent_complete", {
+                "success": False,
+                "error": getattr(pdf_output, "error_message", "unknown"),
+            })
+        except Exception as e:
+            self._ls_log("pdfgen_agent_error", {
+                "success": False,
+                "error": str(e)[:200],
+            })
         return None
