@@ -646,7 +646,7 @@ class InteractiveResearchManager:
             self.planner_agent,
             input_str,
             agent_name="Planner Agent",
-            model_name="gpt-4o",
+            model_name="gpt-4o-mini",
         )
         plan = result.final_output_as(WebSearchPlan)
         return plan
