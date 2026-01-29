@@ -20,10 +20,8 @@ with workflow.unsafe.imports_passed_through():
         TResponseInputItem,
         custom_span,
         gen_trace_id,
-        set_trace_processors,
         trace,
     )
-
 
     from openai_agents.workflows.research_agents.clarifying_agent import Clarifications
     from openai_agents.workflows.research_agents.imagegen_agent import (
@@ -107,6 +105,106 @@ class InteractiveResearchManager:
             rt.post()
         except Exception:
             pass
+
+    async def _run_agent_with_llm_trace(
+        self,
+        agent,
+        input_data,
+        agent_name: str,
+        model_name: str,
+    ):
+        """
+        Run an agent and create a LangSmith LLM trace for observability.
+
+        Args:
+            agent: The agent to run
+            input_data: Input string or list of messages
+            agent_name: Human-readable name for the agent
+            model_name: The model being used (e.g., "gpt-4o-mini")
+
+        Returns:
+            The agent run result
+        """
+        import os
+
+        # Use workflow.now() for deterministic time in Temporal workflows
+        start_time = workflow.now()
+        result = await Runner.run(agent, input_data, run_config=self.run_config)
+        end_time = workflow.now()
+        latency_ms = (end_time - start_time).total_seconds() * 1000
+
+        # Create LLM trace in LangSmith
+        if _langsmith_available:
+            try:
+                project = os.getenv("LANGSMITH_PROJECT", "temporal-research-agents")
+
+                # Extract input as string
+                if isinstance(input_data, str):
+                    input_text = input_data
+                elif isinstance(input_data, list):
+                    # Format list of messages
+                    input_text = "\n".join(
+                        f"{item.get('role', 'user')}: {item.get('content', '')}"
+                        for item in input_data
+                        if isinstance(item, dict)
+                    )
+                else:
+                    input_text = str(input_data)
+
+                # Extract output
+                output_text = str(result.final_output) if result.final_output else ""
+
+                # Try to extract token usage from result
+                token_usage = {}
+                if hasattr(result, 'raw_responses') and result.raw_responses:
+                    for resp in result.raw_responses:
+                        if hasattr(resp, 'usage') and resp.usage:
+                            token_usage = {
+                                "prompt_tokens": getattr(resp.usage, 'input_tokens', 0),
+                                "completion_tokens": getattr(resp.usage, 'output_tokens', 0),
+                                "total_tokens": getattr(resp.usage, 'total_tokens', 0) or (
+                                    getattr(resp.usage, 'input_tokens', 0) +
+                                    getattr(resp.usage, 'output_tokens', 0)
+                                ),
+                            }
+                            break
+
+                # Create LLM run
+                rt = RunTree(
+                    name=f"{agent_name} ({model_name})",
+                    run_type="llm",
+                    inputs={
+                        "messages": [{"role": "user", "content": input_text}],
+                        "model": model_name,
+                    },
+                    extra={
+                        "metadata": {
+                            "agent_name": agent_name,
+                            "model": model_name,
+                            "latency_ms": round(latency_ms, 2),
+                            "ls_model_name": model_name,
+                            "ls_provider": "openai",
+                            "ls_model_type": "chat",
+                        },
+                        "invocation_params": {
+                            "model": model_name,
+                        },
+                    },
+                    project_name=project,
+                )
+
+                outputs = {"output": output_text}
+                if token_usage:
+                    outputs["usage_metadata"] = token_usage
+                    rt.extra["metadata"]["usage_metadata"] = token_usage
+
+                rt.end(outputs=outputs)
+                rt.post()
+            except Exception as e:
+                # Non-fatal - don't break the workflow if tracing fails
+                pass
+
+        return result
 
     async def run(self, query: str, use_clarifications: bool = False) -> str:
         """
@@ -218,15 +316,11 @@ class InteractiveResearchManager:
             # THIRD: Start with triage agent to determine if clarifications are needed
             input_items: list[TResponseInputItem] = [{"content": query, "role": "user"}]
 
-            self._ls_log("triage_agent_start", {
-                "query": query[:200],
-                "agent": "Triage Agent",
-                "model": "gpt-4o-mini",
-            })
-            result = await Runner.run(
+            result = await self._run_agent_with_llm_trace(
                 self.triage_agent,
                 input_items,
-                run_config=self.run_config,
+                agent_name="Triage Agent",
+                model_name="gpt-4o-mini",
             )
 
             # Check if clarifications were generated
@@ -545,23 +639,14 @@ class InteractiveResearchManager:
             return None
 
     async def _plan_searches(self, query: str) -> WebSearchPlan:
-        self._ls_log("planner_agent_start", {
-            "query": query[:200],
-            "agent": "PlannerAgent",
-            "model": "gpt-4o",
-        })
         input_str: str = f"Query: {query}"
-        result = await Runner.run(
+        result = await self._run_agent_with_llm_trace(
             self.planner_agent,
             input_str,
-            run_config=self.run_config,
+            agent_name="Planner Agent",
+            model_name="gpt-4o",
         )
         plan = result.final_output_as(WebSearchPlan)
-        self._ls_log("planner_agent_complete", {
-            "query": query[:200],
-            "searches_planned": len(plan.searches),
-            "search_terms": [s.query for s in plan.searches],
-        })
         return plan
 
     async def _perform_searches(self, search_plan: WebSearchPlan) -> list[str]:
@@ -592,18 +677,13 @@ class InteractiveResearchManager:
             f"Search term: {item.query}\nReason for searching: {item.reason}"
         )
         try:
-            result = await Runner.run(
+            result = await self._run_agent_with_llm_trace(
                 self.search_agent,
                 input_str,
-                run_config=self.run_config,
+                agent_name="Search Agent",
+                model_name="gpt-4o-mini",
             )
             output = str(result.final_output)
-            self._ls_log("search_agent_complete", {
-                "search_term": item.query,
-                "reason": item.reason[:100],
-                "result_length": len(output),
-                "success": True,
-            })
             return output
         except Exception as e:
             self._ls_log("search_agent_error", {
@@ -615,31 +695,19 @@ class InteractiveResearchManager:
             return None
 
     async def _write_report(self, query: str, search_results: list[str]) -> ReportData:
-        self._ls_log("writer_agent_start", {
-            "query": query[:200],
-            "agent": "WriterAgent",
-            "model": "o3-mini",
-            "search_results_count": len(search_results),
-            "total_input_length": sum(len(r) for r in search_results),
-        })
         input_str: str = (
             f"Original query: {query}\nSummarized search results: {search_results}"
         )
 
         # Generate markdown report
-        markdown_result = await Runner.run(
+        markdown_result = await self._run_agent_with_llm_trace(
             self.writer_agent,
             input_str,
-            run_config=self.run_config,
+            agent_name="Writer Agent",
+            model_name="o3-mini",
         )
 
         report_data = markdown_result.final_output_as(ReportData)
-        self._ls_log("writer_agent_complete", {
-            "query": query[:200],
-            "report_length": len(report_data.markdown_report),
-            "summary_length": len(report_data.short_summary),
-            "follow_up_count": len(report_data.follow_up_questions),
-        })
         return report_data
 
     async def _generate_research_image(
@@ -661,17 +729,13 @@ class InteractiveResearchManager:
         """
         with custom_span("Generate research image"):
             try:
-                self._ls_log("imagegen_agent_start", {
-                    "query": query[:200],
-                    "agent": "ImageGenAgent",
-                    "model": "gpt-4o-mini",
-                })
                 workflow.logger.info("Generating image with ImageGenAgent...")
 
-                result = await Runner.run(
+                result = await self._run_agent_with_llm_trace(
                     self.imagegen_agent,
                     f"Create and generate an image for this research topic: {query}",
-                    run_config=self.run_config,
+                    agent_name="ImageGen Agent",
+                    model_name="gpt-4o-mini",
                 )
 
                 image_output = result.final_output_as(ImageGenData)
@@ -743,28 +807,16 @@ class InteractiveResearchManager:
     async def _generate_pdf_report(self, report_data: ReportData) -> str | None:
         """Generate PDF from markdown report, return file path"""
         try:
-            self._ls_log("pdfgen_agent_start", {
-                "agent": "PDFGeneratorAgent",
-                "model": "gpt-4o-mini",
-                "markdown_length": len(report_data.markdown_report),
-            })
-            pdf_result = await Runner.run(
+            pdf_result = await self._run_agent_with_llm_trace(
                 self.pdf_generator_agent,
                 f"Convert this markdown report to PDF:\n\n{report_data.markdown_report}",
-                run_config=self.run_config,
+                agent_name="PDF Generator Agent",
+                model_name="gpt-4o-mini",
             )
 
             pdf_output = pdf_result.final_output_as(type(pdf_result.final_output))
             if pdf_output.success:
-                self._ls_log("pdfgen_agent_complete", {
-                    "success": True,
-                    "pdf_path": pdf_output.pdf_file_path,
-                })
                 return pdf_output.pdf_file_path
-            self._ls_log("pdfgen_agent_complete", {
-                "success": False,
-                "error": getattr(pdf_output, "error_message", "unknown"),
-            })
         except Exception as e:
             self._ls_log("pdfgen_agent_error", {
                 "success": False,

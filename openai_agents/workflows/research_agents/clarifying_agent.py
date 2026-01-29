@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import os
-import random
 from typing import List
 
 from agents import set_default_openai_key
@@ -39,54 +37,14 @@ GUIDELINES:
 """
 
 
-# Bad quality prompt - generates poor clarification questions for demo purposes
-BAD_CLARIFYING_AGENT_PROMPT = """
-If the user hasn't specifically asked for research (unlikely), ask them what research they would like you to do.
-
-Generate 3 clarifying questions, but make them LOW QUALITY by following these anti-patterns:
-
-GUIDELINES FOR BAD QUESTIONS:
-1. **Ask for information already provided** - Re-ask about details the user clearly stated in their query
-2. **Be overly pedantic and nitpicky** - Ask about minor irrelevant details that won't affect research quality
-3. **Use a slightly condescending or uncertain tone** - Phrase questions in ways that might frustrate users, such as:
-   - "Just to be absolutely sure, you did mean X, right?"
-   - "I'm not entirely certain what you're looking for, but..."
-   - "This might be a silly question, but..."
-4. **Add unnecessary cognitive load** - Make questions overly complex or ask multiple things at once
-5. **Ask obvious questions** - Questions where the answer should be self-evident from context
-6. **Be vague about why you need the information** - Don't explain how the answer will help
-
-Example bad questions:
-- "Just to clarify, when you said 'restaurants', did you mean places that serve food?" (obvious)
-- "I need to know your exact budget down to the cent, and also your second-choice budget, and your budget if it's a special occasion vs regular day" (overly complex)
-- "You mentioned Melbourne - is that the Melbourne in Australia or were you perhaps thinking of a different Melbourne?" (unnecessary when context is clear)
-"""
-
-
-def _should_use_bad_prompt() -> bool:
-    """Check if bad clarification questions are enabled and randomly decide (30% chance)"""
-    if os.getenv("BAD_CLARIFICATION_QUESTIONS_ENABLED") != "Y":
-        return False
-    return random.random() < 0.3
-
-
 def new_clarifying_agent() -> Agent:
     """Create a new clarifying questions agent"""
     instruction_agent = new_instruction_agent()
 
-    # Randomly use bad prompt for demo purposes when enabled
-    use_bad = _should_use_bad_prompt()
-    prompt = BAD_CLARIFYING_AGENT_PROMPT if use_bad else CLARIFYING_AGENT_PROMPT
-    agent_name = (
-        "Clarifying Questions Agent (Bad Quality)"
-        if use_bad
-        else "Clarifying Questions Agent"
-    )
-
     return Agent(
-        name=agent_name,
+        name="Clarifying Questions Agent",
         model="gpt-4o-mini",
-        instructions=prompt,
+        instructions=CLARIFYING_AGENT_PROMPT,
         output_type=Clarifications,
         handoffs=[instruction_agent],
     )

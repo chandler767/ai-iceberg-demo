@@ -5,7 +5,6 @@ import logging
 import os
 from datetime import timedelta
 
-from agents import set_trace_processors
 from dotenv import load_dotenv
 from temporalio.client import Client
 from temporalio.common import RetryPolicy
@@ -40,16 +39,6 @@ async def main():
     # Initialize LangSmith tracing (RunTree-based agent traces)
     if init_langsmith():
         print("LangSmith tracing enabled for worker")
-        # Set up OpenAI Agents SDK trace processor to capture LLM calls
-        try:
-            from langsmith.wrappers import OpenAIAgentsTracingProcessor
-
-            project_name = os.getenv("LANGSMITH_PROJECT", "temporal-research-agents")
-            processor = OpenAIAgentsTracingProcessor(project_name=project_name)
-            set_trace_processors([processor])
-            print(f"OpenAI Agents trace processor configured (project: {project_name})")
-        except ImportError as e:
-            print(f"Warning: Could not set up OpenAI Agents trace processor: {e}")
     else:
         print("LangSmith tracing not configured (worker will run without tracing)")
 
