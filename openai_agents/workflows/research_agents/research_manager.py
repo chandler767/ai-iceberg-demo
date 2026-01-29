@@ -165,7 +165,13 @@ class InteractiveResearchManager:
                             }
                             break
 
-                # Create LLM run - use default project name to avoid os.getenv in sandbox
+                # Use workflow timestamps (end_time already captured, start_time calculated)
+                # workflow.now() returns a timezone-aware datetime
+                from datetime import timedelta
+                start_dt = start_time  # Already a datetime from workflow.now()
+                end_dt = end_time      # Already a datetime from workflow.now()
+
+                # Create LLM run with proper timestamps for latency
                 rt = RunTree(
                     name=f"{agent_name} ({model_name})",
                     run_type="llm",
@@ -177,7 +183,6 @@ class InteractiveResearchManager:
                         "metadata": {
                             "agent_name": agent_name,
                             "model": model_name,
-                            "latency_ms": round(latency_ms, 2),
                             "ls_model_name": model_name,
                             "ls_provider": "openai",
                             "ls_model_type": "chat",
@@ -186,6 +191,7 @@ class InteractiveResearchManager:
                             "model": model_name,
                         },
                     },
+                    start_time=start_dt,
                 )
 
                 outputs = {"output": output_text}
@@ -193,9 +199,9 @@ class InteractiveResearchManager:
                     outputs["usage_metadata"] = token_usage
                     rt.extra["metadata"]["usage_metadata"] = token_usage
 
-                rt.end(outputs=outputs)
+                rt.end(outputs=outputs, end_time=end_dt)
                 rt.post()
-                workflow.logger.info(f"[LangSmith] Posted LLM trace for {agent_name}")
+                workflow.logger.info(f"[LangSmith] Posted LLM trace for {agent_name} ({round(latency_ms)}ms)")
             except Exception as e:
                 # Log the error so we can debug
                 workflow.logger.warning(f"[LangSmith] Failed to post LLM trace: {e}")
